@@ -34,6 +34,19 @@ class FFmpegWrapper:
                 f"ffmpeg failed (exit {proc.returncode}): {stderr.decode(errors='replace')}"
             )
 
+    async def _run_atomic(self, out_path: str, *args: str) -> None:
+        """Render ffmpeg output to a temporary file and atomically replace target on success."""
+        target = Path(out_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = target.parent / f".tmp_{target.name}"
+        try:
+            await self._run(*args, str(temp_path))
+            if temp_path.exists():
+                temp_path.replace(target)
+        except Exception:
+            temp_path.unlink(missing_ok=True)
+            raise
+
     # --- Public API ---
 
     async def create_final_video(
@@ -48,8 +61,8 @@ class FFmpegWrapper:
             audio_path: Path to the audio file (MP3/M4A/WAV).
             out_path: Destination path for the rendered MP4.
         """
-        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-        await self._run(
+        await self._run_atomic(
+            out_path,
             "-y",
             "-loop",
             "1",
@@ -70,7 +83,6 @@ class FFmpegWrapper:
             "-pix_fmt",
             "yuv420p",
             "-shortest",
-            out_path,
         )
 
     async def create_short_video(
@@ -86,8 +98,6 @@ class FFmpegWrapper:
             bgm_path: Path to the background music file.
             out_path: Destination path for the rendered short MP4.
         """
-        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-
         # Canvas: 1080x1920 (9:16)
         # Background: scale-to-fill and blur the source image.
         # Foreground: scale to fit within 1080x1920 canvas, centered.
@@ -99,7 +109,8 @@ class FFmpegWrapper:
             "[bg][fg]overlay=(main_w-overlay_w)/2:(main_h-overlay_h)/2"
         )
 
-        await self._run(
+        await self._run_atomic(
+            out_path,
             "-y",
             "-loop",
             "1",
@@ -120,7 +131,6 @@ class FFmpegWrapper:
             "-shortest",
             "-pix_fmt",
             "yuv420p",
-            out_path,
         )
 
     async def create_short_thumbnail(self, img_path: str, out_path: str) -> None:
@@ -133,8 +143,6 @@ class FFmpegWrapper:
             img_path: Path to the source 16:9 thumbnail image.
             out_path: Destination path for the rendered 9:16 image (JPEG/PNG).
         """
-        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-
         vf_filter = (
             "split[v1][v2];"
             "[v1]scale=1080:1920:force_original_aspect_ratio=increase,"
@@ -143,7 +151,8 @@ class FFmpegWrapper:
             "[bg][fg]overlay=(main_w-overlay_w)/2:(main_h-overlay_h)/2"
         )
 
-        await self._run(
+        await self._run_atomic(
+            out_path,
             "-y",
             "-i",
             img_path,
@@ -151,5 +160,4 @@ class FFmpegWrapper:
             vf_filter,
             "-frames:v",
             "1",
-            out_path,
         )

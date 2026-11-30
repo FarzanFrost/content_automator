@@ -7,7 +7,10 @@ import gradio as gr
 from app.backend.config.settings import AppSettings
 from app.backend.entities.project import ProjectState
 from app.backend.repositories.file_repo import FileRepo
-from app.backend.services.automation_service import AutomationService
+from app.backend.services.automation_service import (
+    AutomationService,
+    PartialGenerationError,
+)
 from app.backend.services.notebooklm_auth_service import NotebookLMAuthService
 
 FINAL_VIDEO_HASHTAG = "#IslamicReminder"
@@ -73,6 +76,39 @@ class ContentAutomatorUI:
             self._auth_service = NotebookLMAuthService()
         return self._auth_service
 
+    def _sync_retry_button(self, status_msg: Optional[str]) -> Any:
+        """Show retry button when status indicates an error or failure."""
+        text = status_msg or ""
+        failed = (
+            text.startswith("Error")
+            or text.startswith("❌")
+            or "failed" in text.lower()
+        )
+        return gr.update(visible=failed)
+
+    def _attach_retry_handlers(
+        self,
+        dep: Any,
+        status_comp: gr.Markdown,
+        retry_btn: gr.Button,
+        step_label: str,
+    ) -> Any:
+        """Attach status-driven retry visibility sync and native .failure() fallback."""
+        dep.then(
+            fn=self._sync_retry_button,
+            inputs=[status_comp],
+            outputs=[retry_btn],
+        )
+        dep.failure(
+            fn=lambda: (
+                f"Error: {step_label} failed unexpectedly. Click Retry.",
+                gr.update(visible=True),
+            ),
+            inputs=[],
+            outputs=[status_comp, retry_btn],
+        )
+        return dep
+
     async def on_start_notebooklm(
         self,
         drive_link: str,
@@ -101,9 +137,26 @@ class ContentAutomatorUI:
 
         themes = [t.strip() for t in themes_str.split(",") if t.strip()]
 
-        new_state = await self.service.generate_notebooklm_artifacts(
-            cleaned_link, themes
-        )
+        try:
+            if (
+                current_state.drive_link == cleaned_link
+                and bool(current_state.audio_path)
+            ):
+                new_state = await self.service.generate_notebooklm_artifacts(
+                    cleaned_link, themes, state=current_state
+                )
+            else:
+                new_state = await self.service.generate_notebooklm_artifacts(
+                    cleaned_link, themes
+                )
+        except Exception as exc:
+            preserved_state = getattr(exc, "partial_state", None) or current_state
+            return (
+                preserved_state.summary_v1,
+                gr.update(),
+                preserved_state,
+                f"Error: NotebookLM processing failed: {exc}",
+            )
 
         hashtag_choices = list(new_state.selected_hashtags)
         selected_default = hashtag_choices[:2]
@@ -124,16 +177,29 @@ class ContentAutomatorUI:
     async def on_generate_infographics(
         self,
         state: Optional[ProjectState] = None,
+        upstream_status: Optional[str] = None,
     ) -> Tuple[List[str], ProjectState, str]:
-        """Generate infographics automatically without user intervention."""
+        """Generate infographics automatically or retry only missing/failed images."""
         current_state = state if state is not None else ProjectState()
+
+        if upstream_status and upstream_status.startswith("Error"):
+            return [], current_state, "Skipped: Fix NotebookLM step first."
 
         if not current_state.project_dir or not current_state.summary_v1:
             return [], current_state, "Error: Project directory or summary missing."
 
-        infographics = await self.service.generate_infographics(
-            current_state, n_infographics=3
-        )
+        try:
+            infographics = await self.service.generate_infographics(
+                current_state, n_infographics=3
+            )
+        except PartialGenerationError as exc:
+            return (
+                exc.succeeded_paths,
+                current_state,
+                f"Error: {exc}. Click Retry to generate missing infographics.",
+            )
+        except Exception as exc:
+            return [], current_state, f"Error: Infographic generation failed: {exc}"
 
         status_msg = f"Complete: Generated {len(infographics)} infographics."
         return infographics, current_state, status_msg
@@ -160,7 +226,10 @@ class ContentAutomatorUI:
         current_state = state if state is not None else ProjectState()
         if not current_state.selected_infographic_path:
             return None, "Error: Infographic not selected."
-        video_path = await self.service.create_final_video(current_state)
+        try:
+            video_path = await self.service.create_final_video(current_state)
+        except Exception as exc:
+            return None, f"Error: Final video failed: {exc}"
         return video_path, f"Final video rendered: {video_path}"
 
     async def on_create_short_video(
@@ -170,17 +239,28 @@ class ContentAutomatorUI:
         current_state = state if state is not None else ProjectState()
         if not current_state.selected_infographic_path:
             return None, "Error: Infographic not selected."
-        short_path = await self.service.create_short_video(current_state)
+        try:
+            short_path = await self.service.create_short_video(current_state)
+        except Exception as exc:
+            return None, f"Error: Shorts video failed: {exc}"
         return short_path, f"Shorts video rendered: {short_path}"
 
     async def on_generate_thumbnails(
         self, state: Optional[ProjectState] = None
     ) -> Tuple[List[str], str]:
-        """Independently generate thumbnail concepts and images."""
+        """Independently generate thumbnail concepts and missing thumbnail images."""
         current_state = state if state is not None else ProjectState()
         if not current_state.selected_infographic_path:
             return [], "Error: Infographic not selected."
-        thumbnails = await self.service.generate_thumbnails(current_state)
+        try:
+            thumbnails = await self.service.generate_thumbnails(current_state)
+        except PartialGenerationError as exc:
+            return (
+                exc.succeeded_paths,
+                f"Error: {exc}. Click Retry to generate missing thumbnails.",
+            )
+        except Exception as exc:
+            return [], f"Error: Thumbnail generation failed: {exc}"
         return (
             thumbnails,
             f"Thumbnails generated ({len(thumbnails)}). Please select 1 final thumbnail below.",
@@ -197,7 +277,14 @@ class ContentAutomatorUI:
                 gr.update(interactive=True),
                 "Error: Please select a thumbnail before confirming.",
             )
-        short_thumb_path = await self.service.create_short_thumbnail(current_state)
+        try:
+            short_thumb_path = await self.service.create_short_thumbnail(current_state)
+        except Exception as exc:
+            return (
+                None,
+                gr.update(interactive=True),
+                f"Error: Shorts thumbnail failed: {exc}",
+            )
         return (
             short_thumb_path,
             gr.update(interactive=False),
@@ -329,12 +416,15 @@ class ContentAutomatorUI:
             f"{DISCLAIMER}"
         )
 
-        self.file_repo.save_text_version(
-            final_desc, "final_video_description.md", current_state.project_dir
-        )
-        self.file_repo.save_text_version(
-            short_desc, "short_video_description.md", current_state.project_dir
-        )
+        try:
+            self.file_repo.save_text_version(
+                final_desc, "final_video_description.md", current_state.project_dir
+            )
+            self.file_repo.save_text_version(
+                short_desc, "short_video_description.md", current_state.project_dir
+            )
+        except Exception as exc:
+            return f"Error: Failed to save summary: {exc}", current_state
 
         return (
             f"Saved final and short video descriptions to {current_state.project_dir}",
@@ -479,7 +569,10 @@ class ContentAutomatorUI:
 
     async def on_notebooklm_login(self) -> str:
         """Trigger browser-based NotebookLM login and return result status."""
-        return await self.auth_service.login()
+        try:
+            return await self.auth_service.login()
+        except Exception as exc:
+            return f"Error: NotebookLM login failed: {exc}"
 
     def build_ui(self) -> gr.Blocks:
         """Construct and bind Gradio Blocks application layout."""
@@ -500,6 +593,15 @@ class ContentAutomatorUI:
                         phase1_btn = gr.Button(
                             "Start Phase 1 Processing", variant="primary"
                         )
+                        notebooklm_status_markdown = gr.Markdown(
+                            elem_id="notebooklm_status_markdown"
+                        )
+                        retry_notebooklm_btn = gr.Button(
+                            "Retry NotebookLM",
+                            variant="secondary",
+                            visible=False,
+                            elem_id="retry_notebooklm_btn",
+                        )
 
                     with gr.Accordion("Step 2: Text Review", open=True):
                         summary_textbox = gr.Textbox(
@@ -519,6 +621,12 @@ class ContentAutomatorUI:
                             "Save Edited Summary", variant="secondary"
                         )
                         summary_status_markdown = gr.Markdown()
+                        retry_save_summary_btn = gr.Button(
+                            "Retry Save Summary",
+                            variant="secondary",
+                            visible=False,
+                            elem_id="retry_save_summary_btn",
+                        )
 
                     with gr.Accordion("Step 3: Infographic Selection", open=True):
                         infographics_gallery = gr.Gallery(
@@ -530,6 +638,12 @@ class ContentAutomatorUI:
                             "Confirm Infographic", variant="primary"
                         )
                         infographic_status_markdown = gr.Markdown()
+                        retry_infographics_btn = gr.Button(
+                            "Retry Missing Infographics",
+                            variant="secondary",
+                            visible=False,
+                            elem_id="retry_infographics_btn",
+                        )
 
                     with gr.Accordion("Step 4: Thumbnail Selection", open=True):
                         thumbnails_gallery = gr.Gallery(
@@ -542,6 +656,12 @@ class ContentAutomatorUI:
                             variant="primary",
                         )
                         thumbnail_status_markdown = gr.Markdown()
+                        retry_thumbnails_btn = gr.Button(
+                            "Retry Missing Thumbnails",
+                            variant="secondary",
+                            visible=False,
+                            elem_id="retry_thumbnails_btn",
+                        )
 
                     with gr.Accordion("Step 5: Final Outputs", open=True):
                         with gr.Row():
@@ -550,28 +670,82 @@ class ContentAutomatorUI:
                                     label="Final Video (16:9)"
                                 )
                                 final_video_status_markdown = gr.Markdown()
+                                retry_final_video_btn = gr.Button(
+                                    "Retry Final Video",
+                                    variant="secondary",
+                                    visible=False,
+                                    elem_id="retry_final_video_btn",
+                                )
                             with gr.Column():
                                 shorts_video_player = gr.Video(
                                     label="Shorts Video Fancy (9:16)"
                                 )
                                 shorts_video_status_markdown = gr.Markdown()
+                                retry_short_video_btn = gr.Button(
+                                    "Retry Shorts Video",
+                                    variant="secondary",
+                                    visible=False,
+                                    elem_id="retry_short_video_btn",
+                                )
                             with gr.Column():
                                 shorts_thumb_display = gr.Image(
                                     label="Shorts Thumbnail (9:16)"
                                 )
                                 shorts_thumb_status_markdown = gr.Markdown()
+                                retry_short_thumb_btn = gr.Button(
+                                    "Retry Shorts Thumbnail",
+                                    variant="secondary",
+                                    visible=False,
+                                    elem_id="retry_short_thumb_btn",
+                                )
+
+                    def bind_notebooklm_trigger(trigger_btn: gr.Button) -> None:
+                        nb_dep = trigger_btn.click(
+                            fn=self.on_start_notebooklm,
+                            inputs=[drive_link_input, themes_input, session_state],
+                            outputs=[
+                                summary_textbox,
+                                hashtags_checkbox,
+                                session_state,
+                                notebooklm_status_markdown,
+                            ],
+                        )
+                        self._attach_retry_handlers(
+                            nb_dep,
+                            notebooklm_status_markdown,
+                            retry_notebooklm_btn,
+                            "NotebookLM",
+                        )
+                        nb_dep.success(
+                            fn=lambda status: (
+                                (gr.update(interactive=True), gr.update(interactive=True))
+                                if not (status or "").startswith("Error")
+                                else (gr.update(), gr.update())
+                            ),
+                            inputs=[notebooklm_status_markdown],
+                            outputs=[confirm_infographic_btn, confirm_thumbnail_btn],
+                        )
+                        info_dep = nb_dep.success(
+                            fn=self.on_generate_infographics,
+                            inputs=[session_state, notebooklm_status_markdown],
+                            outputs=[
+                                infographics_gallery,
+                                session_state,
+                                infographic_status_markdown,
+                            ],
+                        )
+                        self._attach_retry_handlers(
+                            info_dep,
+                            infographic_status_markdown,
+                            retry_infographics_btn,
+                            "Infographics",
+                        )
 
                     # Event bindings
-                    phase1_btn.click(
-                        fn=self.on_start_notebooklm,
-                        inputs=[drive_link_input, themes_input, session_state],
-                        outputs=[
-                            summary_textbox,
-                            hashtags_checkbox,
-                            session_state,
-                            summary_status_markdown,
-                        ],
-                    ).then(
+                    bind_notebooklm_trigger(phase1_btn)
+                    bind_notebooklm_trigger(retry_notebooklm_btn)
+
+                    retry_info_dep = retry_infographics_btn.click(
                         fn=self.on_generate_infographics,
                         inputs=[session_state],
                         outputs=[
@@ -579,6 +753,12 @@ class ContentAutomatorUI:
                             session_state,
                             infographic_status_markdown,
                         ],
+                    )
+                    self._attach_retry_handlers(
+                        retry_info_dep,
+                        infographic_status_markdown,
+                        retry_infographics_btn,
+                        "Infographics",
                     )
 
                     summary_textbox.change(
@@ -593,11 +773,18 @@ class ContentAutomatorUI:
                         outputs=[hashtags_checkbox, session_state, summary_char_count],
                     )
 
-                    save_summary_btn.click(
-                        fn=self.on_save_edited_summary,
-                        inputs=[summary_textbox, session_state],
-                        outputs=[summary_status_markdown, session_state],
-                    )
+                    for trigger_btn in (save_summary_btn, retry_save_summary_btn):
+                        save_dep = trigger_btn.click(
+                            fn=self.on_save_edited_summary,
+                            inputs=[summary_textbox, session_state],
+                            outputs=[summary_status_markdown, session_state],
+                        )
+                        self._attach_retry_handlers(
+                            save_dep,
+                            summary_status_markdown,
+                            retry_save_summary_btn,
+                            "Save Summary",
+                        )
 
                     infographics_gallery.select(
                         fn=self.on_select_infographic,
@@ -613,30 +800,54 @@ class ContentAutomatorUI:
                             infographic_status_markdown,
                         ],
                     )
-                    confirm_infographic_btn.click(
-                        fn=self.on_create_final_video,
-                        inputs=[session_state],
-                        outputs=[
-                            final_video_player,
+
+                    for trigger_btn in (confirm_infographic_btn, retry_final_video_btn):
+                        fv_dep = trigger_btn.click(
+                            fn=self.on_create_final_video,
+                            inputs=[session_state],
+                            outputs=[
+                                final_video_player,
+                                final_video_status_markdown,
+                            ],
+                        )
+                        self._attach_retry_handlers(
+                            fv_dep,
                             final_video_status_markdown,
-                        ],
-                    )
-                    confirm_infographic_btn.click(
-                        fn=self.on_create_short_video,
-                        inputs=[session_state],
-                        outputs=[
-                            shorts_video_player,
+                            retry_final_video_btn,
+                            "Final Video",
+                        )
+
+                    for trigger_btn in (confirm_infographic_btn, retry_short_video_btn):
+                        sv_dep = trigger_btn.click(
+                            fn=self.on_create_short_video,
+                            inputs=[session_state],
+                            outputs=[
+                                shorts_video_player,
+                                shorts_video_status_markdown,
+                            ],
+                        )
+                        self._attach_retry_handlers(
+                            sv_dep,
                             shorts_video_status_markdown,
-                        ],
-                    )
-                    confirm_infographic_btn.click(
-                        fn=self.on_generate_thumbnails,
-                        inputs=[session_state],
-                        outputs=[
-                            thumbnails_gallery,
+                            retry_short_video_btn,
+                            "Shorts Video",
+                        )
+
+                    for trigger_btn in (confirm_infographic_btn, retry_thumbnails_btn):
+                        th_dep = trigger_btn.click(
+                            fn=self.on_generate_thumbnails,
+                            inputs=[session_state],
+                            outputs=[
+                                thumbnails_gallery,
+                                thumbnail_status_markdown,
+                            ],
+                        )
+                        self._attach_retry_handlers(
+                            th_dep,
                             thumbnail_status_markdown,
-                        ],
-                    )
+                            retry_thumbnails_btn,
+                            "Thumbnails",
+                        )
 
                     thumbnails_gallery.select(
                         fn=self.on_select_thumbnail,
@@ -644,15 +855,22 @@ class ContentAutomatorUI:
                         outputs=[thumbnail_status_markdown, session_state],
                     )
 
-                    confirm_thumbnail_btn.click(
-                        fn=self.on_confirm_thumbnail,
-                        inputs=[session_state],
-                        outputs=[
-                            shorts_thumb_display,
-                            confirm_thumbnail_btn,
+                    for trigger_btn in (confirm_thumbnail_btn, retry_short_thumb_btn):
+                        st_dep = trigger_btn.click(
+                            fn=self.on_confirm_thumbnail,
+                            inputs=[session_state],
+                            outputs=[
+                                shorts_thumb_display,
+                                confirm_thumbnail_btn,
+                                shorts_thumb_status_markdown,
+                            ],
+                        )
+                        self._attach_retry_handlers(
+                            st_dep,
                             shorts_thumb_status_markdown,
-                        ],
-                    )
+                            retry_short_thumb_btn,
+                            "Shorts Thumbnail",
+                        )
 
                 with gr.Tab("Settings"):
                     gr.Markdown("### Application Configuration")
@@ -692,10 +910,23 @@ class ContentAutomatorUI:
                         variant="primary",
                         elem_id="notebooklm_login_btn",
                     )
-                    notebooklm_login_btn.click(
-                        fn=self.on_notebooklm_login,
-                        inputs=[],
-                        outputs=[auth_status_markdown],
+                    retry_login_btn = gr.Button(
+                        "Retry Login",
+                        variant="secondary",
+                        visible=False,
+                        elem_id="retry_login_btn",
                     )
+                    for trigger_btn in (notebooklm_login_btn, retry_login_btn):
+                        login_dep = trigger_btn.click(
+                            fn=self.on_notebooklm_login,
+                            inputs=[],
+                            outputs=[auth_status_markdown],
+                        )
+                        self._attach_retry_handlers(
+                            login_dep,
+                            auth_status_markdown,
+                            retry_login_btn,
+                            "NotebookLM Login",
+                        )
 
         return demo

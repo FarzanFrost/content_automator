@@ -8,6 +8,7 @@ from typing import List
 class ProjectState:
     """Holds active session state across the Gradio UI lifecycle."""
 
+    drive_link: str = ""
     project_dir: str = ""
     audio_path: str = ""
     summary_v1: str = ""
@@ -18,6 +19,7 @@ class ProjectState:
 
     def reset(self) -> None:
         """Reset state back to initial empty session values."""
+        self.drive_link = ""
         self.project_dir = ""
         self.audio_path = ""
         self.summary_v1 = ""

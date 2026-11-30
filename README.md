@@ -9,8 +9,8 @@ Automated content generation pipeline for Islamic educational content. Takes a F
 | Language | Python 3.11+ |
 | AI / Image Generation | Google Gemini (`google-genai`) — image generation and structured concept extraction |
 | Audio Ingestion | NotebookLM (`notebooklm-py`) |
-| Cloud Storage | Google Drive (`google-api-python-client`) |
-| Video Processing | ffmpeg CLI (`ffmpeg-python`) |
+| Cloud Storage | Google Drive (`httpx`) |
+| Video Processing | ffmpeg CLI (`asyncio` subprocess) |
 | UI | Gradio |
 | Config | pydantic-settings, python-dotenv |
 | Testing | pytest, `IsolatedAsyncioTestCase` |
@@ -41,7 +41,7 @@ content_automator/
 │   │       ├── prompt_manager.py    # PromptManager — AI prompt factory
 │   │       └── ffmpeg_wrapper.py    # FFmpegWrapper — async video/image rendering
 │   └── ui/
-│       └── app.py                   # ContentAutomatorUI — 5-step class-based Gradio UI
+│       └── app.py                   # ContentAutomatorUI — 5-step class-based Gradio UI with per-step retry controls
 ├── resources/                       # Static project assets & templates (e.g., shorts_video_fancy.mp4)
 ├── tests/
 │   ├── test_foundations.py          # Entities and settings tests
@@ -78,13 +78,13 @@ source .venv/Scripts/activate
 
 ### 2. Configuration
 
-Copy `.env.example` to `.env` and populate:
+Create `.env` in project root and populate:
 
 ```env
 GEMINI_IMAGE_API_KEY=your_gemini_image_api_key
 GEMINI_CONCEPTS_API_KEY=your_gemini_concepts_api_key
-GEMINI_IMAGE_MODEL=gemini-2.5-flash-image
-GEMINI_CONCEPTS_MODEL=gemini-2.5-flash
+GEMINI_IMAGE_MODEL=gemini-3.1-flash-image
+GEMINI_CONCEPTS_MODEL=gemini-3.1-flash-lite
 DEFAULT_N_INFOGRAPHICS=1
 SHORTS_BGM_PATH=/path/to/bgm.mp3
 BASE_OUTPUT_DIR=/path/to/output
@@ -138,7 +138,7 @@ Orchestrators dispatch jobs. Domain logic handles transformations. Repositories 
 
 | Class | Module | Responsibility |
 |---|---|---|
-| `AutomationService` | `services.automation_service` | Orchestrate Phase 1 (ingestion, summary, early infographics) and Phase 2 (concepts, thumbnails, videos) |
+| `AutomationService` | `services.automation_service` | Orchestrate modular pipeline steps, idempotent partial-failure retries (`PartialGenerationError`), and legacy Phase 1/2 flows |
 | `NotebookLMAuthService` | `services.notebooklm_auth_service` | Verify Google session cookies, maintain persistent Chrome profile (`fresh=False`), and run Playwright browser login with headless auto-renewal |
 
 ### Utilities
@@ -163,9 +163,9 @@ Orchestrators dispatch jobs. Domain logic handles transformations. Repositories 
 
 | Method | Output |
 |--------|--------|
-| `create_final_video(img, audio, out)` | 16:9 MP4 — static image looped over full audio duration (`-c:a copy`, `yuv420p`) |
-| `create_short_video(img, bgm, out)` | 9:16 MP4 — blur-fill background (`boxblur=20:10`) + centered foreground, BGM stream copy (`-c:a copy`, `-shortest`) |
-| `create_short_thumbnail(img, out)` | 9:16 JPEG/PNG — blur-fill background (`boxblur=20:10`) + centered foreground, single frame |
+| `create_final_video(img, audio, out)` | 16:9 MP4 — static image looped over full audio duration (`-c:a copy`, `yuv420p`, atomic temp replace) |
+| `create_short_video(img, bgm, out)` | 9:16 MP4 — blur-fill background (`boxblur=20:10`) + centered foreground, BGM stream copy (`-c:a copy`, `-shortest`, atomic temp replace) |
+| `create_short_thumbnail(img, out)` | 9:16 JPEG/PNG — blur-fill background (`boxblur=20:10`) + centered foreground, single frame, atomic temp replace |
 
 ---
 

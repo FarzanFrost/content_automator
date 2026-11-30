@@ -1,6 +1,7 @@
 """Automation service orchestrating repositories and utilities for content automation."""
 
 import asyncio
+import json
 import logging
 import re
 import shutil
@@ -8,6 +9,29 @@ from pathlib import Path
 from typing import Any, Callable, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
+
+_PLACEHOLDER_PNG = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc\x00\x01\x00"
+    b"\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+
+class PartialGenerationError(RuntimeError):
+    """Error raised when a batch image generation step fails partially or completely."""
+
+    def __init__(self, message: str, succeeded_paths: Optional[List[str]] = None) -> None:
+        """Initialize with error message and any paths that succeeded before/during run."""
+        super().__init__(message)
+        self.succeeded_paths: List[str] = list(succeeded_paths or [])
+
+
+def _is_valid_generated_image(path: Path) -> bool:
+    """Return True if path exists, is non-empty, and is not the 1x1 placeholder PNG."""
+    if not path.is_file():
+        return False
+    data = path.read_bytes()
+    return len(data) > 0 and data != _PLACEHOLDER_PNG
 
 from app.backend.config.settings import AppSettings
 from app.backend.entities.ai_models import ConceptList, ThumbnailConcept
@@ -71,52 +95,88 @@ class AutomationService:
             return None
 
     async def generate_notebooklm_artifacts(
-        self, drive_link: str, themes: List[str]
+        self,
+        drive_link: str,
+        themes: List[str],
+        state: Optional[ProjectState] = None,
     ) -> ProjectState:
         """Download audio, setup project env, and generate NotebookLM summary and hashtags.
+
+        Reuses already-downloaded local audio when retrying the same drive_link.
 
         Args:
             drive_link: Google Drive URL to the source audio.
             themes: List of creative themes.
+            state: Optional existing ProjectState for idempotent retries.
 
         Returns:
             Populated ProjectState with project directory, audio, summary, and hashtags.
         """
-        # 1. Download audio via GoogleDriveRepo and extract filename
-        downloaded_path = Path(
-            self._gdrive_repo.download_audio(drive_link, str(self._file_repo._base_dir))
+        reusable_audio = (
+            state is not None
+            and state.drive_link == drive_link
+            and bool(state.project_dir)
+            and bool(state.audio_path)
+            and Path(state.audio_path).is_file()
+            and Path(state.audio_path).stat().st_size > 0
         )
-        filename = downloaded_path.name
 
-        # 2. Setup project environment via FileRepo
-        project_dir_str = self._file_repo.create_project_env(filename)
-        project_dir = Path(project_dir_str)
-        final_audio_path = project_dir / filename
-
-        # Relocate audio to project directory if needed
-        if (
-            downloaded_path.resolve() != final_audio_path.resolve()
-            and downloaded_path.exists()
-        ):
+        if reusable_audio and state is not None:
+            project_dir = Path(state.project_dir)
             project_dir.mkdir(parents=True, exist_ok=True)
-            downloaded_path.replace(final_audio_path)
-            target_audio_str = str(final_audio_path.resolve())
-        elif downloaded_path.exists():
-            target_audio_str = str(downloaded_path.resolve())
+            target_audio_str = str(Path(state.audio_path).resolve())
         else:
-            target_audio_str = str(final_audio_path.resolve())
+            # 1. Download audio via GoogleDriveRepo and extract filename
+            downloaded_path = Path(
+                self._gdrive_repo.download_audio(
+                    drive_link, str(self._file_repo._base_dir)
+                )
+            )
+            filename = downloaded_path.name
 
-        # 3. Concurrently await NotebookLM summary and hashtags
-        raw_summary, hashtags = await asyncio.gather(
-            self._notebooklm_repo.generate_summary(target_audio_str),
-            self._notebooklm_repo.generate_hashtags(target_audio_str),
-        )
+            # 2. Setup project environment via FileRepo
+            project_dir_str = self._file_repo.create_project_env(filename)
+            project_dir = Path(project_dir_str)
+            final_audio_path = project_dir / filename
+
+            # Relocate audio to project directory if needed
+            if (
+                downloaded_path.resolve() != final_audio_path.resolve()
+                and downloaded_path.exists()
+            ):
+                project_dir.mkdir(parents=True, exist_ok=True)
+                downloaded_path.replace(final_audio_path)
+                target_audio_str = str(final_audio_path.resolve())
+            elif downloaded_path.exists():
+                target_audio_str = str(downloaded_path.resolve())
+            else:
+                target_audio_str = str(final_audio_path.resolve())
+
+        # 3. Concurrently await NotebookLM summary and hashtags; preserve audio on failure for retry
+        try:
+            raw_summary, hashtags = await asyncio.gather(
+                self._notebooklm_repo.generate_summary(target_audio_str),
+                self._notebooklm_repo.generate_hashtags(target_audio_str),
+            )
+        except Exception as exc:
+            setattr(
+                exc,
+                "partial_state",
+                ProjectState(
+                    drive_link=drive_link,
+                    project_dir=str(project_dir.resolve()),
+                    audio_path=target_audio_str,
+                    themes=list(themes),
+                ),
+            )
+            raise
         summary = clean_summary(raw_summary)
 
         # 4. Save summary as v1_auto.md via FileRepo
         self._file_repo.save_text_version(summary, "v1_auto.md", str(project_dir))
 
         return ProjectState(
+            drive_link=drive_link,
             project_dir=str(project_dir.resolve()),
             audio_path=target_audio_str,
             summary_v1=summary,
@@ -124,10 +184,51 @@ class AutomationService:
             selected_hashtags=hashtags,
         )
 
+    async def _generate_missing_images(
+        self, items: List[Tuple[str, str]], label: str
+    ) -> List[str]:
+        """Generate only missing images for (prompt, out_file) pairs and surface failures."""
+        resolved: List[Optional[str]] = []
+        pending: List[Tuple[int, str, str]] = []
+
+        for idx, (prompt, out_file) in enumerate(items):
+            if _is_valid_generated_image(Path(out_file)):
+                resolved.append(out_file)
+            else:
+                resolved.append(None)
+                pending.append((idx, prompt, out_file))
+
+        errors: List[str] = []
+        if pending:
+            results = await asyncio.gather(
+                *[
+                    self._gemini_repo.generate_image(prompt, out_file)
+                    for _, prompt, out_file in pending
+                ],
+                return_exceptions=True,
+            )
+            for (idx, _, out_file), result in zip(pending, results):
+                if isinstance(result, BaseException):
+                    logger.error("Failed to generate %s at %s: %s", label, out_file, result)
+                    errors.append(f"{Path(out_file).name}: {result}")
+                else:
+                    resolved[idx] = result or out_file
+
+        succeeded = [p for p in resolved if p is not None]
+        if errors:
+            raise PartialGenerationError(
+                f"{len(errors)}/{len(items)} {label} failed ({'; '.join(errors)})",
+                succeeded_paths=succeeded,
+            )
+        return succeeded
+
     async def generate_infographics(
         self, state: ProjectState, n_infographics: int = 3
     ) -> List[str]:
-        """Generate infographic images for the project summary.
+        """Generate missing infographic images for the project summary.
+
+        Skips already-generated valid images on retry and raises PartialGenerationError
+        preserving succeeded paths if any generation fails.
 
         Args:
             state: Populated ProjectState with project_dir and summary_v1.
@@ -143,19 +244,55 @@ class AutomationService:
         infographics_dir = Path(state.project_dir) / "infographics"
         infographics_dir.mkdir(parents=True, exist_ok=True)
 
-        tasks = []
-        out_paths: List[str] = []
-        for i in range(1, n_infographics + 1):
-            out_path = infographics_dir / f"infographic_{i}.png"
-            out_file = str(out_path.resolve())
-            out_paths.append(out_file)
-            tasks.append(self._safe_generate_image(prompt, out_file))
+        items = [
+            (prompt, str((infographics_dir / f"infographic_{i}.png").resolve()))
+            for i in range(1, n_infographics + 1)
+        ]
+        return await self._generate_missing_images(items, "infographics")
 
-        await asyncio.gather(*tasks)
-        return out_paths
+    def _load_or_invalidate_concepts(
+        self, thumbnails_dir: Path, state: ProjectState
+    ) -> Optional[List[ThumbnailConcept]]:
+        """Return cached concepts if metadata matches current state; otherwise clear stale files."""
+        concepts_file = thumbnails_dir / "concepts.json"
+        if not concepts_file.is_file():
+            return None
+        try:
+            payload = json.loads(concepts_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+
+        if (
+            payload.get("selected_infographic_path") == state.selected_infographic_path
+            and payload.get("themes") == list(state.themes)
+            and payload.get("summary_v1") == state.summary_v1
+        ):
+            return [ThumbnailConcept.model_validate(c) for c in payload.get("concepts", [])]
+
+        for stale in thumbnails_dir.glob("thumbnail_*.png"):
+            stale.unlink(missing_ok=True)
+        return None
+
+    def _save_concepts(
+        self,
+        thumbnails_dir: Path,
+        state: ProjectState,
+        concepts: List[ThumbnailConcept],
+    ) -> None:
+        """Atomically persist generated thumbnail concepts for idempotent retries."""
+        concepts_file = thumbnails_dir / "concepts.json"
+        temp_file = thumbnails_dir / ".tmp_concepts.json"
+        payload = {
+            "selected_infographic_path": state.selected_infographic_path,
+            "themes": list(state.themes),
+            "summary_v1": state.summary_v1,
+            "concepts": [c.model_dump() for c in concepts],
+        }
+        temp_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        temp_file.replace(concepts_file)
 
     async def generate_thumbnails(self, state: ProjectState) -> List[str]:
-        """Generate concept list and thumbnails in parallel with Gemini.
+        """Generate concept list (cached for retries) and missing thumbnails in parallel.
 
         Args:
             state: Populated ProjectState with selected infographic path.
@@ -166,44 +303,42 @@ class AutomationService:
         if not state.selected_infographic_path:
             raise ValueError("No selected infographic found in project state.")
 
-        concept_prompts: List[str] = [
-            self._prompt_manager.get_concept_prompt(state.summary_v1, theme=None)
-        ]
-        for theme in state.themes:
-            concept_prompts.append(
-                self._prompt_manager.get_concept_prompt(state.summary_v1, theme=theme)
-            )
-
-        concept_lists: List[ConceptList] = await asyncio.gather(
-            *[
-                self._gemini_repo.generate_structured_concepts(
-                    prompt, state.selected_infographic_path
-                )
-                for prompt in concept_prompts
-            ]
-        )
-
-        flattened_concepts: List[ThumbnailConcept] = []
-        for cl in concept_lists:
-            flattened_concepts.extend(cl.concepts)
-
         thumbnails_dir = Path(state.project_dir) / "thumbnails"
         thumbnails_dir.mkdir(parents=True, exist_ok=True)
-        thumbnail_tasks = []
-        thumbnail_paths: List[str] = []
 
+        flattened_concepts = self._load_or_invalidate_concepts(thumbnails_dir, state)
+        if flattened_concepts is None:
+            concept_prompts: List[str] = [
+                self._prompt_manager.get_concept_prompt(state.summary_v1, theme=None)
+            ]
+            for theme in state.themes:
+                concept_prompts.append(
+                    self._prompt_manager.get_concept_prompt(state.summary_v1, theme=theme)
+                )
+
+            concept_lists: List[ConceptList] = await asyncio.gather(
+                *[
+                    self._gemini_repo.generate_structured_concepts(
+                        prompt, state.selected_infographic_path
+                    )
+                    for prompt in concept_prompts
+                ]
+            )
+
+            flattened_concepts = []
+            for cl in concept_lists:
+                flattened_concepts.extend(cl.concepts)
+            self._save_concepts(thumbnails_dir, state, flattened_concepts)
+
+        items: List[Tuple[str, str]] = []
         for i, concept in enumerate(flattened_concepts, 1):
             out_path = str((thumbnails_dir / f"thumbnail_{i}.png").resolve())
-            thumbnail_paths.append(out_path)
             thumb_prompt = self._prompt_manager.get_thumbnail_prompt(
                 concept.model_dump(), state.selected_infographic_path
             )
-            thumbnail_tasks.append(
-                self._gemini_repo.generate_image(thumb_prompt, out_path)
-            )
+            items.append((thumb_prompt, out_path))
 
-        await asyncio.gather(*thumbnail_tasks)
-        return thumbnail_paths
+        return await self._generate_missing_images(items, "thumbnails")
 
     async def create_final_video(self, state: ProjectState) -> str:
         """Compose 16:9 MP4 video using selected infographic and audio track.
@@ -257,7 +392,9 @@ class AutomationService:
         effective_shorts_path = shorts_video_path
         if fancy_src.exists():
             fancy_dest = project_path / "shorts_video_fancy.mp4"
-            shutil.copy2(fancy_src, fancy_dest)
+            temp_fancy = project_path / ".tmp_shorts_video_fancy.mp4"
+            shutil.copy2(fancy_src, temp_fancy)
+            temp_fancy.replace(fancy_dest)
             effective_shorts_path = str(fancy_dest.resolve())
 
         return effective_shorts_path
@@ -302,18 +439,12 @@ class AutomationService:
         infographics_dir = project_dir / "infographics"
         infographics_dir.mkdir(parents=True, exist_ok=True)
         placeholders: List[str] = []
-
-        placeholder_png = (
-            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
-            b"\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc\x00\x01\x00"
-            b"\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
-        )
         prompt = self._prompt_manager.get_infographic_prompt(state.summary_v1)
 
         for i in range(1, n_infographics + 1):
             out_path = infographics_dir / f"infographic_{i}.png"
             if not out_path.exists():
-                out_path.write_bytes(placeholder_png)
+                out_path.write_bytes(_PLACEHOLDER_PNG)
             out_file = str(out_path.resolve())
             placeholders.append(out_file)
             task = asyncio.create_task(self._safe_generate_image(prompt, out_file))

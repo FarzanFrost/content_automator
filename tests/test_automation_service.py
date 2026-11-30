@@ -8,8 +8,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 from app.backend.entities.ai_models import ConceptList, ThumbnailConcept
 from app.backend.entities.project import ProjectState
-from app.backend.services.automation_service import (AutomationService,
-                                                     clean_summary)
+from app.backend.services.automation_service import (
+    AutomationService,
+    PartialGenerationError,
+    clean_summary,
+)
 
 
 class TestAutomationService(unittest.IsolatedAsyncioTestCase):
@@ -555,4 +558,182 @@ class TestAutomationService(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state.summary_v1, expected_clean)
         self.file_repo.save_text_version.assert_called_once_with(
             expected_clean, "v1_auto.md", str(project_dir)
+        )
+
+    async def test_generate_notebooklm_artifacts_reuses_audio_on_retry(self) -> None:
+        """Verify retry with matching drive_link and existing audio skips Google Drive download."""
+        project_dir = self.tmp_path / "project_retry"
+        project_dir.mkdir(parents=True, exist_ok=True)
+        existing_audio = project_dir / "audio.mp3"
+        existing_audio.write_bytes(b"existing-audio-bytes")
+
+        service = AutomationService(
+            file_repo=self.file_repo,
+            gdrive_repo=self.gdrive_repo,
+            notebooklm_repo=self.notebooklm_repo,
+            gemini_repo=self.gemini_repo,
+            prompt_manager=self.prompt_manager,
+            ffmpeg_wrapper=self.ffmpeg_wrapper,
+        )
+
+        prev_state = ProjectState(
+            drive_link="https://drive.google.com/file/d/same123/view",
+            project_dir=str(project_dir.resolve()),
+            audio_path=str(existing_audio.resolve()),
+        )
+
+        new_state = await service.generate_notebooklm_artifacts(
+            drive_link="https://drive.google.com/file/d/same123/view",
+            themes=["Theme1"],
+            state=prev_state,
+        )
+
+        self.gdrive_repo.download_audio.assert_not_called()
+        self.assertEqual(new_state.audio_path, str(existing_audio.resolve()))
+        self.assertEqual(new_state.drive_link, "https://drive.google.com/file/d/same123/view")
+
+    async def test_generate_notebooklm_artifacts_downloads_when_drive_link_changed(self) -> None:
+        """Verify different drive_link triggers fresh download even if prior state exists."""
+        test_audio = self.tmp_path / "new_audio.mp3"
+        test_audio.write_bytes(b"new-audio")
+        self.gdrive_repo.download_audio.return_value = str(test_audio)
+        project_dir = self.tmp_path / "project_new"
+        self.file_repo.create_project_env.return_value = str(project_dir)
+
+        service = AutomationService(
+            file_repo=self.file_repo,
+            gdrive_repo=self.gdrive_repo,
+            notebooklm_repo=self.notebooklm_repo,
+            gemini_repo=self.gemini_repo,
+            prompt_manager=self.prompt_manager,
+            ffmpeg_wrapper=self.ffmpeg_wrapper,
+        )
+        prev_state = ProjectState(
+            drive_link="https://drive.google.com/file/d/old/view",
+            project_dir=str(self.tmp_path),
+            audio_path=str(test_audio),
+        )
+
+        new_state = await service.generate_notebooklm_artifacts(
+            drive_link="https://drive.google.com/file/d/new/view",
+            themes=[],
+            state=prev_state,
+        )
+
+        self.gdrive_repo.download_audio.assert_called_once()
+        self.assertEqual(new_state.drive_link, "https://drive.google.com/file/d/new/view")
+
+    async def test_generate_infographics_skips_existing_valid_and_retries_only_missing(
+        self,
+    ) -> None:
+        """Verify retry skips valid infographics on disk and regenerates only missing/placeholder ones."""
+        project_dir = self.tmp_path / "proj_info_retry"
+        info_dir = project_dir / "infographics"
+        info_dir.mkdir(parents=True, exist_ok=True)
+        # infographic_1 already valid
+        (info_dir / "infographic_1.png").write_bytes(b"valid-png-bytes-1")
+        # infographic_2 is a 1x1 placeholder from interrupted phase_1
+        placeholder_png = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc\x00\x01\x00"
+            b"\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        (info_dir / "infographic_2.png").write_bytes(placeholder_png)
+        # infographic_3 is missing
+
+        service = AutomationService(
+            file_repo=self.file_repo,
+            gemini_repo=self.gemini_repo,
+            prompt_manager=self.prompt_manager,
+        )
+        state = ProjectState(
+            project_dir=str(project_dir),
+            summary_v1="Summary",
+        )
+
+        paths = await service.generate_infographics(state, n_infographics=3)
+
+        self.assertEqual(len(paths), 3)
+        self.assertEqual(self.gemini_repo.generate_image.call_count, 2)
+        called_targets = [
+            Path(c[0][1]).name for c in self.gemini_repo.generate_image.call_args_list
+        ]
+        self.assertEqual(called_targets, ["infographic_2.png", "infographic_3.png"])
+
+    async def test_generate_infographics_partial_failure_raises_with_succeeded_paths(
+        self,
+    ) -> None:
+        """Verify partial failure raises PartialGenerationError carrying succeeded infographic paths."""
+        project_dir = self.tmp_path / "proj_info_partial"
+        project_dir.mkdir(parents=True, exist_ok=True)
+
+        async def fake_gen_img(prompt: str, out: str) -> str:
+            if out.endswith("infographic_2.png"):
+                raise RuntimeError("Quota error on #2")
+            Path(out).parent.mkdir(parents=True, exist_ok=True)
+            Path(out).write_bytes(b"real-image-data")
+            return out
+
+        self.gemini_repo.generate_image = AsyncMock(side_effect=fake_gen_img)
+        service = AutomationService(
+            file_repo=self.file_repo,
+            gemini_repo=self.gemini_repo,
+            prompt_manager=self.prompt_manager,
+        )
+        state = ProjectState(project_dir=str(project_dir), summary_v1="Summary")
+
+        with self.assertRaises(PartialGenerationError) as ctx:
+            await service.generate_infographics(state, n_infographics=3)
+
+        self.assertEqual(len(ctx.exception.succeeded_paths), 2)
+        self.assertTrue(ctx.exception.succeeded_paths[0].endswith("infographic_1.png"))
+        self.assertTrue(ctx.exception.succeeded_paths[1].endswith("infographic_3.png"))
+
+    async def test_generate_thumbnails_partial_failure_and_idempotent_retry(self) -> None:
+        """Verify thumbnail generation saves concepts.json, surfaces partial failures, and retries only missing."""
+        project_dir = self.tmp_path / "proj_thumb_retry"
+        project_dir.mkdir(parents=True, exist_ok=True)
+        info_path = str((project_dir / "info.png").resolve())
+
+        fail_second = True
+
+        async def fake_gen_thumb(prompt: str, out: str) -> str:
+            if fail_second and out.endswith("thumbnail_2.png"):
+                raise RuntimeError("Transient error on #2")
+            Path(out).parent.mkdir(parents=True, exist_ok=True)
+            Path(out).write_bytes(b"valid-thumbnail-bytes")
+            return out
+
+        self.gemini_repo.generate_image = AsyncMock(side_effect=fake_gen_thumb)
+        service = AutomationService(
+            gemini_repo=self.gemini_repo,
+            prompt_manager=self.prompt_manager,
+        )
+        state = ProjectState(
+            project_dir=str(project_dir),
+            summary_v1="Summary",
+            themes=[],
+            selected_infographic_path=info_path,
+        )
+
+        with self.assertRaises(PartialGenerationError) as ctx:
+            await service.generate_thumbnails(state)
+
+        self.assertEqual(len(ctx.exception.succeeded_paths), 2)
+        self.assertTrue((project_dir / "thumbnails" / "concepts.json").exists())
+        self.assertEqual(self.gemini_repo.generate_structured_concepts.call_count, 1)
+        self.assertEqual(self.gemini_repo.generate_image.call_count, 3)
+
+        # Retry: concepts.json reused, only thumbnail_2.png regenerated
+        fail_second = False
+        self.gemini_repo.generate_image.reset_mock()
+        self.gemini_repo.generate_structured_concepts.reset_mock()
+
+        all_paths = await service.generate_thumbnails(state)
+
+        self.assertEqual(len(all_paths), 3)
+        self.gemini_repo.generate_structured_concepts.assert_not_called()
+        self.assertEqual(self.gemini_repo.generate_image.call_count, 1)
+        self.assertTrue(
+            self.gemini_repo.generate_image.call_args[0][1].endswith("thumbnail_2.png")
         )

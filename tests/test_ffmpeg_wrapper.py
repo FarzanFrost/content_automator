@@ -29,7 +29,7 @@ class TestFFmpegWrapper(unittest.IsolatedAsyncioTestCase):
 
         mock_exec.assert_awaited_once()
         args = mock_exec.call_args[0]
-        self.assertIn("output/final.mp4", args)
+        self.assertIn(str(Path("output/.tmp_final.mp4")), args)
         self.assertIn("-c:a", args)
         idx = args.index("-c:a")
         self.assertEqual(args[idx + 1], "copy")
@@ -81,7 +81,7 @@ class TestFFmpegWrapper(unittest.IsolatedAsyncioTestCase):
 
         mock_exec.assert_awaited_once()
         args = mock_exec.call_args[0]
-        self.assertIn("output/short.mp4", args)
+        self.assertIn(str(Path("output/.tmp_short.mp4")), args)
         self.assertIn("-vf", args)
         self.assertNotIn("-filter_complex", args)
         self.assertNotIn("-stream_loop", args)
@@ -137,7 +137,7 @@ class TestFFmpegWrapper(unittest.IsolatedAsyncioTestCase):
 
         mock_exec.assert_awaited_once()
         args = mock_exec.call_args[0]
-        self.assertIn("output/short_thumb.jpg", args)
+        self.assertIn(str(Path("output/.tmp_short_thumb.jpg")), args)
         self.assertIn("-vf", args)
         self.assertNotIn("-filter_complex", args)
         self.assertIn("boxblur=20:10", str(args))
@@ -160,6 +160,51 @@ class TestFFmpegWrapper(unittest.IsolatedAsyncioTestCase):
                 img_path="thumb.jpg",
                 out_path="output/short_thumb.jpg",
             )
+
+    @patch("app.backend.utils.ffmpeg_wrapper.asyncio.create_subprocess_exec")
+    async def test_atomic_write_replaces_target_and_cleans_temp_on_failure(
+        self, mock_exec: AsyncMock
+    ) -> None:
+        """Verifies atomic temp file is renamed on success and unlinked on failure."""
+        import tempfile
+
+        from app.backend.utils.ffmpeg_wrapper import FFmpegWrapper
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "final.mp4"
+            temp_file = Path(tmp) / ".tmp_final.mp4"
+
+            async def fake_exec_success(*args: str, **kwargs: object) -> MagicMock:
+                temp_file.write_bytes(b"rendered-video")
+                proc = MagicMock()
+                proc.communicate = AsyncMock(return_value=(b"", b""))
+                proc.returncode = 0
+                return proc
+
+            mock_exec.side_effect = fake_exec_success
+            wrapper = FFmpegWrapper()
+            await wrapper.create_final_video("thumb.jpg", "sermon.mp3", str(out_file))
+
+            self.assertTrue(out_file.exists())
+            self.assertEqual(out_file.read_bytes(), b"rendered-video")
+            self.assertFalse(temp_file.exists())
+
+            async def fake_exec_fail(*args: str, **kwargs: object) -> MagicMock:
+                temp_file.write_bytes(b"corrupt-partial")
+                proc = MagicMock()
+                proc.communicate = AsyncMock(return_value=(b"", b"boom"))
+                proc.returncode = 1
+                return proc
+
+            mock_exec.side_effect = fake_exec_fail
+            with self.assertRaises(RuntimeError):
+                await wrapper.create_final_video(
+                    "thumb.jpg", "sermon.mp3", str(out_file)
+                )
+
+            self.assertFalse(temp_file.exists())
+            # Previous valid output preserved
+            self.assertEqual(out_file.read_bytes(), b"rendered-video")
 
 
 if __name__ == "__main__":
