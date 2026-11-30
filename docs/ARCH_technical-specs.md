@@ -25,8 +25,6 @@
 
 | Key / Resource | Type | Scope | Notes |
 |----------------|------|-------|-------|
-| `CONTENT_CACHE_DIR` | Directory Path | Local state | Cache directory for intermediate artifacts |
-| `APP_CONFIG_PATH` | File Path | Global config | Path to configuration file |
 | `GEMINI_IMAGE_API_KEY` | Environment Variable | Global config | API key for Gemini image generation calls |
 | `GEMINI_CONCEPTS_API_KEY` | Environment Variable | Global config | API key for Gemini structured concept generation calls |
 | `GEMINI_IMAGE_MODEL` | Environment Variable | Global config | Model used for Gemini image generation (default: `gemini-3.1-flash-image`) |
@@ -43,6 +41,10 @@
 | `SHORT_MAX_DURATION` | Constant | Video output | Maximum short-form video duration: 60 s |
 | `NOTEBOOKLM_STORAGE_PATH` | File Path (`~/.notebooklm/profiles/default/storage_state.json`) | Local auth state | Preserved Google session cookies for `NotebookLMClient` |
 | `NOTEBOOKLM_HEADLESS_REAUTH` | Environment Variable | Runtime auth config | Enables silent headless NotebookLM re-auth (`1`) in `NotebookLMRepo._get_client` |
+| `LLM_RETRY_MAX_ATTEMPTS` | Environment Variable | Global config | Maximum attempts (initial + retries) for transient LLM failures (default: `4`) |
+| `LLM_RETRY_INITIAL_DELAY` | Environment Variable | Global config | Initial backoff delay in seconds before first LLM retry (default: `2.0`) |
+| `LLM_RETRY_MAX_DELAY` | Environment Variable | Global config | Maximum backoff delay in seconds between LLM retries (default: `30.0`) |
+| `LLM_RETRY_EXP_BASE` | Environment Variable | Global config | Exponential backoff multiplier for LLM retries (default: `2.0`) |
 
 ### Data Models & Schemas
 
@@ -53,6 +55,7 @@
 | `ProjectState` | Dataclass | `app.backend.entities.project` | Mutable session state container for Gradio UI lifecycle |
 | `AppSettings` | Pydantic BaseSettings | `app.backend.config.settings` | Configuration manager reading `.env` and environment variables |
 | `PartialGenerationError` | Exception (`RuntimeError`) | `app.backend.services.automation_service` | Carries `succeeded_paths` when batch image generation fails partially or completely |
+| `RetryableEmptyResponseError` | Exception (`ValueError`) | `app.backend.utils.retry` | Raised on empty LLM image/text responses to trigger exponential backoff retries while preserving `ValueError` compatibility |
 
 ### Presentation & UI
 
@@ -83,6 +86,7 @@
 |---------|--------|---------|
 | `PromptManager` | `app.backend.utils.prompt_manager` | Factory class producing formatted prompt strings for NotebookLM (summaries, hashtags) and Gemini/Imagen (infographics, concepts, thumbnails) |
 | `FFmpegWrapper` | `app.backend.utils.ffmpeg_wrapper` | Async wrapper around ffmpeg CLI for final video, 9:16 short video, and short thumbnail rendering |
+| `retry_async` / `is_retryable_llm_error` | `app.backend.utils.retry` | Async exponential backoff with jitter and transient error classification for Gemini and NotebookLM calls |
 
 ---
 
@@ -133,6 +137,7 @@
 - **NotebookLM Persistent Browser Profile & System Chrome**: `NotebookLMAuthService._run_browser_login` sets `fresh=False` in `prepare_login_paths` to preserve the persistent browser profile directory (`~/.notebooklm/profiles/default/browser_profile`), eliminating repeated credential entry and 2FA prompts across logins. `_get_preferred_browser` detects and prioritizes installed Google Chrome (`C:/Program Files/Google/Chrome/Application/chrome.exe`) over bundled Chromium.
 - **NotebookLM Session Keepalive & Headless Auto-Renewal**: `NotebookLMRepo._get_client` initializes `NotebookLMClient.from_storage(keepalive=600, allow_headless=True)` and sets `NOTEBOOKLM_HEADLESS_REAUTH=1`. Periodic keepalive calls `RotateCookies` every 10 minutes to prevent token expiration during execution. If session cookies expire after inactivity, client performs silent headless re-auth in the background against the persistent browser profile without user interruption.
 - **Idempotent Per-Component Retries & Atomic Outputs**: `ProjectState.drive_link` tracks the active URL so `AutomationService.generate_notebooklm_artifacts` skips re-downloading existing local audio on retry and preserves `partial_state` if NotebookLM fails mid-step. `generate_infographics` and `generate_thumbnails` check `_is_valid_generated_image` (excluding missing, empty, or 1×1 `_PLACEHOLDER_PNG` files) to regenerate only missing/failed images, persisting `thumbnails/concepts.json` (invalidated on infographic, theme, or summary changes) and raising `PartialGenerationError` with `succeeded_paths` on partial failure. `FFmpegWrapper` renders to `.tmp_<name>` and atomically replaces the target file on success (unlinking `.tmp_` on error), and `create_short_video` atomically copies `shorts_video_fancy.mp4`.
+- **LLM Exponential Backoff Retries**: `GeminiRepo` (`generate_image`, `generate_structured_concepts`) and `NotebookLMRepo` (`notebooks.create`, `sources.add_file`, `chat.ask`) wrap remote LLM/RPC calls in `retry_async` configured via `AppSettings.LLM_RETRY_*`. Transient rate-limit (`429`), high-demand/server (`5xx`, `UNAVAILABLE`, `RESOURCE_EXHAUSTED`), network/timeout, and `RetryableEmptyResponseError` failures back off exponentially with jitter; auth (`AuthError`) and non-retryable client (`400`/`403`/`404`) errors fail immediately. `NotebookLMRepo._ingest_and_ask` retries `chat.ask` independently inside the active client context so transient query failures do not recreate duplicate notebooks or re-upload audio.
 
 ---
 

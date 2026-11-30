@@ -85,6 +85,7 @@ Code blocks, commit messages, PR descriptions: write normal always.
   - [x] Gallery fullscreen preview, summary sanitization, 16:9 infographic prompt, and dual video descriptions (111 tests passing)
   - [x] Persistent Chrome session (`fresh=False`), 600s keepalive rotation, and headless background re-auth (115 tests passing)
   - [x] Per-component UI retry buttons (`.failure()`/`.success()`) and idempotent atomic retries for audio, partial images, concepts, and FFmpeg (132 tests passing)
+  - [x] Exponential backoff retries (`retry_async`) with jitter and transient error classification for Gemini and NotebookLM calls (149 tests passing)
 
 
 ## Commands

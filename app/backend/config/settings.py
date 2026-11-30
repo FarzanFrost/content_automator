@@ -22,7 +22,7 @@ class AppSettings(BaseSettings):
         description="Google Gemini API key used for structured concept generation",
     )
     GEMINI_IMAGE_MODEL: str = Field(
-        default="gemini-nano-banana-2.1",
+        default="gemini-3.1-flash-image",
         description="Google Gemini model used for image generation",
     )
     GEMINI_CONCEPTS_MODEL: str = Field(
@@ -44,6 +44,22 @@ class AppSettings(BaseSettings):
     RESOURCES_DIR: str = Field(
         default="resources",
         description="Root resources directory path for static assets",
+    )
+    LLM_RETRY_MAX_ATTEMPTS: int = Field(
+        default=4,
+        description="Maximum attempts (initial + retries) for transient LLM failures",
+    )
+    LLM_RETRY_INITIAL_DELAY: float = Field(
+        default=2.0,
+        description="Initial backoff delay in seconds before first LLM retry",
+    )
+    LLM_RETRY_MAX_DELAY: float = Field(
+        default=30.0,
+        description="Maximum backoff delay in seconds between LLM retries",
+    )
+    LLM_RETRY_EXP_BASE: float = Field(
+        default=2.0,
+        description="Exponential backoff multiplier for LLM retries",
     )
 
     @classmethod

@@ -109,6 +109,10 @@ class TestAppSettings(unittest.TestCase):
         self.assertIsInstance(settings.SHORTS_BGM_PATH, str)
         self.assertIsInstance(settings.BASE_OUTPUT_DIR, str)
         self.assertEqual(settings.RESOURCES_DIR, "resources")
+        self.assertEqual(settings.LLM_RETRY_MAX_ATTEMPTS, 4)
+        self.assertEqual(settings.LLM_RETRY_INITIAL_DELAY, 2.0)
+        self.assertEqual(settings.LLM_RETRY_MAX_DELAY, 30.0)
+        self.assertEqual(settings.LLM_RETRY_EXP_BASE, 2.0)
 
     def test_app_settings_custom_values(self) -> None:
         settings = AppSettings(

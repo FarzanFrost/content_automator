@@ -39,7 +39,8 @@ content_automator/
 │   │   │   └── notebooklm_auth_service.py # NotebookLMAuthService — browser login & session management
 │   │   └── utils/
 │   │       ├── prompt_manager.py    # PromptManager — AI prompt factory
-│   │       └── ffmpeg_wrapper.py    # FFmpegWrapper — async video/image rendering
+│   │       ├── ffmpeg_wrapper.py    # FFmpegWrapper — async video/image rendering
+│   │       └── retry.py             # retry_async — exponential backoff for LLM calls
 │   └── ui/
 │       └── app.py                   # ContentAutomatorUI — 5-step class-based Gradio UI with per-step retry controls
 ├── resources/                       # Static project assets & templates (e.g., shorts_video_fancy.mp4)
@@ -52,6 +53,7 @@ content_automator/
 │   ├── test_notebooklm_repo.py
 │   ├── test_prompt_manager.py
 │   ├── test_ffmpeg_wrapper.py
+│   ├── test_retry.py
 │   ├── test_automation_service.py
 │   └── test_ui_app.py
 ├── docs/                            # Living Docs (source of truth)
@@ -89,6 +91,10 @@ DEFAULT_N_INFOGRAPHICS=1
 SHORTS_BGM_PATH=/path/to/bgm.mp3
 BASE_OUTPUT_DIR=/path/to/output
 RESOURCES_DIR=resources
+LLM_RETRY_MAX_ATTEMPTS=4
+LLM_RETRY_INITIAL_DELAY=2.0
+LLM_RETRY_MAX_DELAY=30.0
+LLM_RETRY_EXP_BASE=2.0
 ```
 
 ### 3. Run
@@ -147,6 +153,7 @@ Orchestrators dispatch jobs. Domain logic handles transformations. Repositories 
 |-------|--------|---------------|
 | `PromptManager` | `utils.prompt_manager` | Factory methods returning formatted prompt strings for NotebookLM, Imagen 3, and Gemini |
 | `FFmpegWrapper` | `utils.ffmpeg_wrapper` | Async wrapper producing final video, 9:16 short video, and 9:16 short thumbnail |
+| `retry_async` / `is_retryable_llm_error` | `utils.retry` | Async exponential backoff with jitter, transient error classification, and `RetryableEmptyResponseError` for Gemini/NotebookLM |
 
 #### `PromptManager` methods
 
