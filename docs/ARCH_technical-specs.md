@@ -29,8 +29,8 @@
 | `APP_CONFIG_PATH` | File Path | Global config | Path to configuration file |
 | `GEMINI_IMAGE_API_KEY` | Environment Variable | Global config | API key for Gemini image generation calls |
 | `GEMINI_CONCEPTS_API_KEY` | Environment Variable | Global config | API key for Gemini structured concept generation calls |
-| `GEMINI_IMAGE_MODEL` | Environment Variable | Global config | Model used for Gemini image generation (e.g. `gemini-2.5-flash-image`) |
-| `GEMINI_CONCEPTS_MODEL` | Environment Variable | Global config | Model used for structured concept generation (e.g. `gemini-2.5-flash`) |
+| `GEMINI_IMAGE_MODEL` | Environment Variable | Global config | Model used for Gemini image generation (default: `gemini-3.1-flash-image`) |
+| `GEMINI_CONCEPTS_MODEL` | Environment Variable | Global config | Model used for structured concept generation (default: `gemini-3.1-flash-lite`) |
 | `DEFAULT_N_INFOGRAPHICS` | Environment Variable | Global config | Default count for infographic generation (default: 1) |
 | `SHORTS_BGM_PATH` | Environment Variable | Global config | Path to background music track for shorts |
 | `BASE_OUTPUT_DIR` | Environment Variable | Global config | Root output directory path for project assets |
@@ -42,6 +42,7 @@
 | `SHORT_CANVAS_H` | Constant | Video output | Short-form canvas height: 1920 px (9:16) |
 | `SHORT_MAX_DURATION` | Constant | Video output | Maximum short-form video duration: 60 s |
 | `NOTEBOOKLM_STORAGE_PATH` | File Path (`~/.notebooklm/profiles/default/storage_state.json`) | Local auth state | Preserved Google session cookies for `NotebookLMClient` |
+| `NOTEBOOKLM_HEADLESS_REAUTH` | Environment Variable | Runtime auth config | Enables silent headless NotebookLM re-auth (`1`) in `NotebookLMRepo._get_client` |
 
 ### Data Models & Schemas
 
@@ -51,6 +52,7 @@
 | `ConceptList` | Pydantic BaseModel | `app.backend.entities.ai_models` | Collection container for multiple `ThumbnailConcept` items |
 | `ProjectState` | Dataclass | `app.backend.entities.project` | Mutable session state container for Gradio UI lifecycle |
 | `AppSettings` | Pydantic BaseSettings | `app.backend.config.settings` | Configuration manager reading `.env` and environment variables |
+| `PartialGenerationError` | Exception (`RuntimeError`) | `app.backend.services.automation_service` | Carries `succeeded_paths` when batch image generation fails partially or completely |
 
 ### Presentation & UI
 
@@ -111,25 +113,26 @@
 - **Gradio Gallery Event Value Extraction**: In `ContentAutomatorUI._extract_path_from_event`, gallery `.select()` events extract file paths across varying Gradio versions and payload formats (dict with image object, dict with caption, raw string, or tuple list) to ensure robust state synchronization.
 - **NotebookLM Client Async Context Lifecycle**: In `NotebookLMRepo`, `_get_client` is decorated with `@asynccontextmanager` ensuring `NotebookLMClient` is entered and exited via `async with` blocks during `generate_summary` and `generate_hashtags`, preventing unhandled session disconnects or hanging connections.
 - **NotebookLM Session Cookie Verification**: `NotebookLMAuthService.is_authenticated` asserts that `storage_state.json` contains both `SID` and `__Secure-1PSIDTS` cookies required by Google services; missing tokens indicate expired or partial sessions.
-- **Phase 1 NotebookLM Authentication Gate**: `ContentAutomatorUI.on_start_phase_1` validates `auth_service.is_authenticated()` prior to dispatching processing, returning a direct user prompt to login if unauthenticated and preventing downstream ingestion failures.
+- **Phase 1 NotebookLM Authentication Gate**: Both live `ContentAutomatorUI.on_start_notebooklm` and legacy `on_start_phase_1` validate `auth_service.is_authenticated()` prior to dispatching processing, returning a direct user prompt to login if unauthenticated and preventing downstream ingestion failures.
 - **Gemini Developer API Image Modality**: `GeminiRepo.generate_image` uses `generate_content` with `types.GenerateContentConfig(response_modalities=['IMAGE'])` to support Gemini Developer API mode without requiring Vertex AI enterprise endpoints.
 - **Gemini Split Client Architecture**: `GeminiRepo` maintains two separate `genai.Client` instances — `_image_client` (keyed by `GEMINI_IMAGE_API_KEY`, model `GEMINI_IMAGE_MODEL`) and `_concepts_client` (keyed by `GEMINI_CONCEPTS_API_KEY`, model `GEMINI_CONCEPTS_MODEL`) — allowing independent quota, project, and model configuration per operation type. Both clients are injectable for testing.
 - **Safe Background Image Generation**: `AutomationService._safe_generate_image` wraps `GeminiRepo.generate_image` in a try/except, logging errors without re-raising, so background task failures never surface as unhandled exceptions in the Gradio event loop.
 - **Gradio Output Path Whitelisting & Placeholders**: `run.py` whitelists `BASE_OUTPUT_DIR` in `demo.launch(allowed_paths=[...])`, and `AutomationService.phase_1_process` writes immediate placeholder PNG files to disk, ensuring Gradio file cache validation passes before async image generation completes.
-- **Phase 1 Background Task Completion**: `ContentAutomatorUI.on_start_phase_1` awaits any pending `service._background_tasks` before returning to Gradio, ensuring completed full-resolution infographics are loaded into `gr.Gallery` without stale/blank caches.
+- **Phase 1 Background Task Completion (Legacy)**: `ContentAutomatorUI.on_start_phase_1` awaits any pending `service._background_tasks` before returning to Gradio, ensuring completed full-resolution infographics are loaded into `gr.Gallery` without stale/blank caches.
 - **Authoritative Project Path Resolution**: `ContentAutomatorUI.on_select_infographic` and `on_select_thumbnail` resolve selected paths from Gradio's temp cache back to canonical files in `project_dir` (`infographics/` or `thumbnails/`).
 - **Even Dimension Padding in Video Encoding**: `FFmpegWrapper.create_final_video` applies `-vf "pad=ceil(iw/2)*2:ceil(ih/2)*2"` ensuring video dimensions are divisible by 2 for `libx264` + `yuv420p` encoding.
 - **Shorts BGM Autodetection & Fancy Video Rendering**: In `AutomationService.phase_2_process`, if `shorts_bgm_dont_delete.m4a` exists in `RESOURCES_DIR` and no explicit `_bgm_path` is configured, it is selected as the BGM track and rendered via `create_short_video` directly to `shorts_video_fancy.mp4`.
 - **Fast Video Encoding Presets**: `FFmpegWrapper.create_final_video` and `create_short_video` apply `-preset veryfast` alongside `-tune stillimage` to accelerate static image video encoding without quality loss, reducing full-sermon encode durations from ~10 minutes to under ~60 seconds.
-- **Phase 2 Real-Time Progress Tracking**: `ContentAutomatorUI.on_confirm_infographic` wires `gr.Progress` into `AutomationService.phase_2_process`, providing visual feedback across concept generation, parallel thumbnail rendering, and FFmpeg video encoding.
-- **Chained Phase 1 Execution**: In `ContentAutomatorUI.build_ui`, `phase1_btn.click` triggers `on_start_notebooklm` and chains via `.then(...)` to `on_generate_infographics`. NotebookLM summary and hashtags display first, while Gemini infographic generation runs automatically without user intervention and displays loading on the gallery.
-- **Isolated Parallel Media Rendering**: `confirm_infographic_btn` disables immediately upon click (`gr.update(interactive=False)`) and attaches 3 concurrent event listeners (`on_create_final_video`, `on_create_short_video`, `on_generate_thumbnails`). Each output UI block displays its own isolated loading spinner.
+- **Phase 2 Real-Time Progress Tracking (Legacy)**: `ContentAutomatorUI.on_confirm_infographic` wires `gr.Progress` into `AutomationService.phase_2_process`, providing visual feedback across concept generation, parallel thumbnail rendering, and FFmpeg video encoding.
+- **Chained Phase 1 Execution**: In `ContentAutomatorUI.build_ui`, `phase1_btn.click` (and `retry_notebooklm_btn.click`) triggers `on_start_notebooklm`, resets `confirm_infographic_btn` and `confirm_thumbnail_btn` to `interactive=True` on non-error `.success()`, and chains via `.success(...)` to `on_generate_infographics` (which skips if `upstream_status` starts with `"Error"`).
+- **Isolated Parallel Media Rendering**: `confirm_infographic_btn` disables immediately upon valid click (`gr.update(interactive=False)`) and attaches 3 concurrent event listeners (`on_create_final_video`, `on_create_short_video`, `on_generate_thumbnails`). Each output UI block displays its own isolated loading spinner and dedicated Retry button on failure.
 - **Selected 16:9 Thumbnail for Short Thumbnail**: `create_short_thumbnail` strictly targets `state.selected_thumbnail_path` (16:9 thumbnail selected in Step 4 and confirmed via `confirm_thumbnail_btn`), preventing aspect-ratio distortions and errors from using infographics.
 - **Summary Sanitization**: `clean_summary` in `automation_service` strips markdown formatting (`#`, `*`, `---`), inline citations (`[1]`, `[1, 2]`), and collapses 3+ consecutive newlines to 2 before persisting `v1_auto.md`. Runs on raw NotebookLM output before state and file storage.
 - **Infographic 16:9 Aspect Ratio**: `PromptManager.get_infographic_prompt` includes `(16:9 ratio)` directive in the Gemini image generation prompt, ensuring generated infographics match the video frame aspect ratio.
 - **Dual Video Description Files**: `ContentAutomatorUI.on_save_edited_summary` writes `final_video_description.md` (with `#IslamicReminder`) and `short_video_description.md` (with `#IslamicShorts`), each containing audio filename, hashtags, common tag, summary, and disclaimer. Replaces legacy single `v2_edited.md` output.
 - **NotebookLM Persistent Browser Profile & System Chrome**: `NotebookLMAuthService._run_browser_login` sets `fresh=False` in `prepare_login_paths` to preserve the persistent browser profile directory (`~/.notebooklm/profiles/default/browser_profile`), eliminating repeated credential entry and 2FA prompts across logins. `_get_preferred_browser` detects and prioritizes installed Google Chrome (`C:/Program Files/Google/Chrome/Application/chrome.exe`) over bundled Chromium.
 - **NotebookLM Session Keepalive & Headless Auto-Renewal**: `NotebookLMRepo._get_client` initializes `NotebookLMClient.from_storage(keepalive=600, allow_headless=True)` and sets `NOTEBOOKLM_HEADLESS_REAUTH=1`. Periodic keepalive calls `RotateCookies` every 10 minutes to prevent token expiration during execution. If session cookies expire after inactivity, client performs silent headless re-auth in the background against the persistent browser profile without user interruption.
+- **Idempotent Per-Component Retries & Atomic Outputs**: `ProjectState.drive_link` tracks the active URL so `AutomationService.generate_notebooklm_artifacts` skips re-downloading existing local audio on retry and preserves `partial_state` if NotebookLM fails mid-step. `generate_infographics` and `generate_thumbnails` check `_is_valid_generated_image` (excluding missing, empty, or 1×1 `_PLACEHOLDER_PNG` files) to regenerate only missing/failed images, persisting `thumbnails/concepts.json` (invalidated on infographic, theme, or summary changes) and raising `PartialGenerationError` with `succeeded_paths` on partial failure. `FFmpegWrapper` renders to `.tmp_<name>` and atomically replaces the target file on success (unlinking `.tmp_` on error), and `create_short_video` atomically copies `shorts_video_fancy.mp4`.
 
 ---
 

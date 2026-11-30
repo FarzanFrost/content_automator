@@ -84,13 +84,14 @@ Code blocks, commit messages, PR descriptions: write normal always.
   - [x] Decoupled Phase 1/Phase 2 UI workflow with chained infographic generation and isolated loading states (107 tests passing)
   - [x] Gallery fullscreen preview, summary sanitization, 16:9 infographic prompt, and dual video descriptions (111 tests passing)
   - [x] Persistent Chrome session (`fresh=False`), 600s keepalive rotation, and headless background re-auth (115 tests passing)
+  - [x] Per-component UI retry buttons (`.failure()`/`.success()`) and idempotent atomic retries for audio, partial images, concepts, and FFmpeg (132 tests passing)
 
 
 ## Commands
-- `python -m src.main`: local development.
+- `python run.py`: local development.
 - `.venv\Scripts\python.exe -m pytest`: run tests.
-- `python -m build`: production build.
-- `python scripts/bump_version.py`: sync version across all files. Never manually edit version numbers.
+- `python -m build`: production build (pending `pyproject.toml`).
+- `python scripts/bump_version.py`: sync version across all files (pending `scripts/bump_version.py`). Never manually edit version numbers.
 
 ## Project Notes
 > Python environment active (.venv). Living Docs initialized.

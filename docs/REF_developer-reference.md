@@ -22,17 +22,17 @@
 
 | Command | Purpose |
 |---------|---------|
-| `python -m src.main` | Local development |
+| `python run.py` | Local development |
 | `.venv\Scripts\python.exe -m pytest` | Run tests (.venv execution) |
-| `python -m build` | Production build |
-| `python scripts/bump_version.py` | Sync version across all files |
+| `python -m build` | Production build (pending `pyproject.toml`) |
+| `python scripts/bump_version.py` | Sync version across all files (pending script) |
 
 ### Version
 
 | Item | Detail |
 |------|--------|
-| Source of truth | `pyproject.toml` |
-| Bump command | `python scripts/bump_version.py` |
+| Source of truth | `pyproject.toml` (pending) |
+| Bump command | `python scripts/bump_version.py` (pending) |
 | Files auto-updated | `pyproject.toml`, `AGENTS.md`, `docs/*.md` |
 
 ### Python Environment & Standards Reference

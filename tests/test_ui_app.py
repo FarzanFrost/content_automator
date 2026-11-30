@@ -9,7 +9,10 @@ import pytest
 
 from app.backend.entities.project import ProjectState
 from app.backend.repositories.file_repo import FileRepo
-from app.backend.services.automation_service import AutomationService
+from app.backend.services.automation_service import (
+    AutomationService,
+    PartialGenerationError,
+)
 from app.ui.app import ContentAutomatorUI
 
 
@@ -570,3 +573,187 @@ async def test_on_confirm_thumbnail() -> None:
     assert path_err is None
     assert btn_update_err["interactive"] is True
     assert "Error" in status_err
+
+
+def test_build_ui_includes_retry_buttons_initially_hidden() -> None:
+    """Verify build_ui creates hidden Retry buttons for all retryable steps."""
+    ui = ContentAutomatorUI()
+    blocks = ui.build_ui()
+    by_id = {
+        c.elem_id: c
+        for c in blocks.blocks.values()
+        if getattr(c, "elem_id", None)
+    }
+    expected_ids = [
+        "retry_notebooklm_btn",
+        "retry_infographics_btn",
+        "retry_save_summary_btn",
+        "retry_thumbnails_btn",
+        "retry_final_video_btn",
+        "retry_short_video_btn",
+        "retry_short_thumb_btn",
+        "retry_login_btn",
+    ]
+    for elem_id in expected_ids:
+        assert elem_id in by_id, f"Missing retry button {elem_id}"
+        assert by_id[elem_id].visible is False
+
+
+def test_sync_retry_button_toggles_visibility() -> None:
+    """Verify _sync_retry_button shows button only on Error/Failed status."""
+    ui = ContentAutomatorUI()
+    assert ui._sync_retry_button("Error: timeout")["visible"] is True
+    assert ui._sync_retry_button("❌ Not authenticated")["visible"] is True
+    assert ui._sync_retry_button("Complete: done")["visible"] is False
+    assert ui._sync_retry_button("")["visible"] is False
+
+
+@pytest.mark.anyio
+async def test_on_start_notebooklm_exception_returns_error_and_preserves_state() -> None:
+    """Verify on_start_notebooklm catches service errors and preserves existing state."""
+    mock_service = MagicMock(spec=AutomationService)
+    mock_service.generate_notebooklm_artifacts = AsyncMock(
+        side_effect=RuntimeError("NotebookLM API timeout")
+    )
+    mock_auth = MagicMock()
+    mock_auth.is_authenticated.return_value = True
+
+    ui = ContentAutomatorUI(service=mock_service, auth_service=mock_auth)
+    prev_state = ProjectState(project_dir="/existing/proj", audio_path="/existing/proj/a.mp3")
+
+    summary, hashtags_update, out_state, status_msg = await ui.on_start_notebooklm(
+        "https://drive.google.com/file/d/abc/view", "faith", prev_state
+    )
+
+    assert "Error" in status_msg
+    assert "timeout" in status_msg
+    assert out_state is prev_state
+
+
+@pytest.mark.anyio
+async def test_on_generate_infographics_skips_when_upstream_failed() -> None:
+    """Verify chained on_generate_infographics skips execution when NotebookLM step failed."""
+    mock_service = MagicMock(spec=AutomationService)
+    mock_service.generate_infographics = AsyncMock()
+    ui = ContentAutomatorUI(service=mock_service)
+    state = ProjectState(project_dir="/workspace/proj", summary_v1="Stale summary")
+
+    paths, out_state, status_msg = await ui.on_generate_infographics(
+        state, upstream_status="Error: NotebookLM failed"
+    )
+
+    mock_service.generate_infographics.assert_not_awaited()
+    assert paths == []
+    assert "Skipped" in status_msg
+
+
+@pytest.mark.anyio
+async def test_on_generate_infographics_partial_failure_returns_succeeded_and_error() -> None:
+    """Verify partial infographic failure displays succeeded images and reports Error for retry."""
+    mock_service = MagicMock(spec=AutomationService)
+    mock_service.generate_infographics = AsyncMock(
+        side_effect=PartialGenerationError(
+            "1 infographic failed",
+            succeeded_paths=["/proj/infographics/infographic_1.png"],
+        )
+    )
+    ui = ContentAutomatorUI(service=mock_service)
+    state = ProjectState(project_dir="/proj", summary_v1="Summary")
+
+    paths, out_state, status_msg = await ui.on_generate_infographics(state)
+
+    assert paths == ["/proj/infographics/infographic_1.png"]
+    assert "Error" in status_msg
+
+
+def test_on_save_edited_summary_exception_returns_error() -> None:
+    """Verify on_save_edited_summary catches filesystem exceptions and returns Error."""
+    mock_file_repo = MagicMock(spec=FileRepo)
+    mock_file_repo.save_text_version.side_effect = OSError("Disk full")
+    ui = ContentAutomatorUI(file_repo=mock_file_repo)
+    state = ProjectState(project_dir="/proj")
+
+    status_msg, out_state = ui.on_save_edited_summary("Summary", state)
+
+    assert "Error" in status_msg
+    assert "Disk full" in status_msg
+    assert out_state is state
+
+
+@pytest.mark.anyio
+async def test_on_create_final_video_exception_returns_error() -> None:
+    """Verify on_create_final_video catches exceptions and returns Error status."""
+    mock_service = MagicMock(spec=AutomationService)
+    mock_service.create_final_video = AsyncMock(side_effect=RuntimeError("ffmpeg crash"))
+    ui = ContentAutomatorUI(service=mock_service)
+    state = ProjectState(selected_infographic_path="/proj/info.png")
+
+    path, status = await ui.on_create_final_video(state)
+
+    assert path is None
+    assert "Error" in status
+    assert "ffmpeg crash" in status
+
+
+@pytest.mark.anyio
+async def test_on_create_short_video_exception_returns_error() -> None:
+    """Verify on_create_short_video catches exceptions and returns Error status."""
+    mock_service = MagicMock(spec=AutomationService)
+    mock_service.create_short_video = AsyncMock(side_effect=RuntimeError("bgm missing"))
+    ui = ContentAutomatorUI(service=mock_service)
+    state = ProjectState(selected_infographic_path="/proj/info.png")
+
+    path, status = await ui.on_create_short_video(state)
+
+    assert path is None
+    assert "Error" in status
+    assert "bgm missing" in status
+
+
+@pytest.mark.anyio
+async def test_on_generate_thumbnails_partial_failure_returns_succeeded_and_error() -> None:
+    """Verify partial thumbnail failure returns succeeded thumbnails and Error status."""
+    mock_service = MagicMock(spec=AutomationService)
+    mock_service.generate_thumbnails = AsyncMock(
+        side_effect=PartialGenerationError(
+            "2 thumbnails failed",
+            succeeded_paths=["/proj/thumbnails/thumbnail_1.png"],
+        )
+    )
+    ui = ContentAutomatorUI(service=mock_service)
+    state = ProjectState(selected_infographic_path="/proj/info.png")
+
+    paths, status = await ui.on_generate_thumbnails(state)
+
+    assert paths == ["/proj/thumbnails/thumbnail_1.png"]
+    assert "Error" in status
+
+
+@pytest.mark.anyio
+async def test_on_confirm_thumbnail_exception_keeps_button_interactive() -> None:
+    """Verify on_confirm_thumbnail catches exceptions and leaves button interactive for retry."""
+    mock_service = MagicMock(spec=AutomationService)
+    mock_service.create_short_thumbnail = AsyncMock(
+        side_effect=RuntimeError("ffmpeg thumb failure")
+    )
+    ui = ContentAutomatorUI(service=mock_service)
+    state = ProjectState(selected_thumbnail_path="/proj/thumb_1.png")
+
+    path, btn_update, status = await ui.on_confirm_thumbnail(state)
+
+    assert path is None
+    assert btn_update["interactive"] is True
+    assert "Error" in status
+
+
+@pytest.mark.anyio
+async def test_on_notebooklm_login_exception_returns_error() -> None:
+    """Verify on_notebooklm_login catches exceptions and returns Error status."""
+    mock_auth = MagicMock()
+    mock_auth.login = AsyncMock(side_effect=RuntimeError("Browser closed"))
+    ui = ContentAutomatorUI(auth_service=mock_auth)
+
+    result = await ui.on_notebooklm_login()
+
+    assert "Error" in result
+    assert "Browser closed" in result
